@@ -1,3 +1,7 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Pixel Skate Park</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -140,9 +144,12 @@ kbd{font-family:var(--font-pixel);font-size:10px;border:1px solid var(--fg);padd
   .rail{position:static;width:auto;overflow:visible;margin-top:18px;padding:12px}
   .stage.touching .card{display:none}
 }
+.rec-live{background:#e2342f!important;color:#fff!important;border-color:#e2342f!important;animation:recPulse 1.2s ease-in-out infinite}@keyframes recPulse{50%{opacity:.7}}@media (prefers-reduced-motion:reduce){.rec-live{animation:none}}
+.stage .recdot{position:absolute;top:12px;right:12px;z-index:5;display:flex;gap:6px;align-items:center;padding:4px 10px;border-radius:999px;background:rgba(0,0,0,.6);color:#fff;font:600 13px/1.4 Figtree,system-ui,sans-serif;pointer-events:none}.stage .recdot i{width:9px;height:9px;border-radius:50%;background:#e2342f}
 </style>
 
 <div class="stage" id="stage">
+  <div class="recdot" id="recDot" hidden><i></i><span id="recTime">00:00</span></div>
   <canvas id="view" aria-label="Isometric pixel-art skatepark diorama with four autonomous skaters"></canvas>
   <header class="brand">
     <h1><i aria-hidden="true"></i>PIXEL SKATE PARK</h1>
@@ -171,6 +178,16 @@ kbd{font-family:var(--font-pixel);font-size:10px;border:1px solid var(--fg);padd
 </div>
 
 <aside class="rail panel" id="rail" aria-label="Park controls">
+  <section>
+    <h2>Record</h2>
+    <div class="grid2">
+      <button class="btn primary" id="recBtn">● Record</button>
+      <button class="btn" id="recSave" disabled>Save video</button>
+    </div>
+    <label class="switch"><input type="checkbox" id="recAudio" checked><span aria-hidden="true"></span>Include sound</label>
+    <p class="note" id="recNote">Records the park view. Turn Sound on first to capture the music.</p>
+    <video id="recPreview" controls playsinline hidden style="width:100%;border-radius:8px;background:#000"></video>
+  </section>
   <section>
     <h2>Light</h2>
     <div class="seg" id="segLight" role="group" aria-label="Time of day">
@@ -1355,9 +1372,9 @@ const AUDIO = { ctx:null, on:false, vol:0.7, nextE:-1, cheer:0 };
   let C, master, music, sfx, noise, distCurve; const L={};
   function mkNoise(){ const b=C.createBuffer(1,C.sampleRate*2,C.sampleRate), d=b.getChannelData(0); for(let i=0;i<d.length;i++) d[i]=Math.random()*2-1; return b; }
   function loop(type,freq,q){ const s=C.createBufferSource(); s.buffer=noise; s.loop=true; const f=C.createBiquadFilter(); f.type=type; f.frequency.value=freq; f.Q.value=q||0.7; const g=C.createGain(); g.gain.value=0; s.connect(f); f.connect(g); g.connect(sfx); s.start(); return g; }
-  AUDIO.init=()=>{
+  window.__PSP_AUDIO=AUDIO; AUDIO.init=()=>{
     if(C) return; C=new (window.AudioContext||window.webkitAudioContext)(); AUDIO.ctx=C;
-    master=C.createGain(); master.gain.value=0; const comp=C.createDynamicsCompressor(); comp.threshold.value=-14; comp.ratio.value=4; master.connect(comp); comp.connect(C.destination);
+    master=C.createGain(); master.gain.value=0; const comp=C.createDynamicsCompressor(); comp.threshold.value=-14; comp.ratio.value=4; master.connect(comp); comp.connect(C.destination); AUDIO.out=comp;
     music=C.createGain(); music.gain.value=0.5; music.connect(master); sfx=C.createGain(); sfx.gain.value=0.9; sfx.connect(master);
     noise=mkNoise(); distCurve=new Float32Array(1024); for(let i=0;i<1024;i++){ const x=i/512-1; distCurve[i]=Math.tanh(x*18)*0.8; }
     L.roll=loop('lowpass',380); L.grind=loop('bandpass',2600,4); L.spray=loop('highpass',5200); L.crowd=loop('bandpass',650,0.6); L.crowd2=loop('bandpass',1500,1.2);
@@ -2650,4 +2667,52 @@ measure();
 if(document.fonts){ const redraw=()=>{ board.lbl.userData.draw(); if(WRITER.rebuild) WRITER.rebuild(); const seen=new Set(); scene.traverse(o=>{ const t=o.material&&o.material.map; if(t&&t.userData&&t.userData.draw&&!seen.has(t)){ seen.add(t); t.userData.draw(); } }); };
   Promise.allSettled(['15px Silkscreen','20px Bungee','20px "Rubik Bubbles"','20px "Permanent Marker"'].map(f=>document.fonts.load(f))).then(redraw); }
 requestAnimationFrame(t=>{ last=t; frame(t); });
+</script>
+
+<script>
+{
+  const btn=document.getElementById('recBtn'), saveBtn=document.getElementById('recSave'), note=document.getElementById('recNote');
+  const prev=document.getElementById('recPreview'), dot=document.getElementById('recDot'), tEl=document.getElementById('recTime');
+  const audioChk=document.getElementById('recAudio'), canvas=document.getElementById('view');
+  let rec=null, chunks=[], blob=null, ext='webm', t0=0, timer=0, url='', audioDest=null, dlApi;
+  if(!window.MediaRecorder||!canvas.captureStream){ btn.disabled=true; note.textContent='Recording is not supported in this browser.'; }
+  const pickType=()=>{ const c=['video/mp4;codecs=avc1,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'];
+    for(const m of c){ try{ if(MediaRecorder.isTypeSupported(m)) return m; }catch(e){} } return ''; };
+  const fmt=s=>String(Math.floor(s/60)).padStart(2,'0')+':'+String(Math.floor(s%60)).padStart(2,'0');
+  if(window.claude&&window.claude.use){ dlApi=window.claude.use('downloads').catch(()=>null); }
+  function start(){
+    const stream=canvas.captureStream(60);
+    const A=window.__PSP_AUDIO; let withAudio=false;
+    if(audioChk.checked&&A&&A.ctx&&A.out&&A.on){
+      try{ if(!audioDest||audioDest.context!==A.ctx){ audioDest=A.ctx.createMediaStreamDestination(); A.out.connect(audioDest); }
+        audioDest.stream.getAudioTracks().forEach(tr=>stream.addTrack(tr)); withAudio=true; }catch(e){}
+    }
+    const type=pickType(); ext=type.includes('mp4')?'mp4':'webm';
+    try{ rec=new MediaRecorder(stream,type?{mimeType:type,videoBitsPerSecond:8e6}:{videoBitsPerSecond:8e6}); }
+    catch(e){ note.textContent='Could not start recording: '+e.message; return; }
+    chunks=[]; rec.ondataavailable=e=>{ if(e.data&&e.data.size) chunks.push(e.data); };
+    rec.onstop=finish; rec.start(500);
+    t0=performance.now(); dot.hidden=false; tEl.textContent='00:00';
+    timer=setInterval(()=>{ tEl.textContent=fmt((performance.now()-t0)/1000); btn.textContent='■ Stop  '+tEl.textContent; },250);
+    btn.textContent='■ Stop'; btn.classList.add('rec-live'); saveBtn.disabled=true;
+    note.textContent=withAudio?'Recording video + sound…':'Recording video (no sound — turn Sound on before recording to include it)…';
+  }
+  function finish(){
+    clearInterval(timer); dot.hidden=true; btn.textContent='● Record'; btn.classList.remove('rec-live');
+    const tracks=rec.stream.getVideoTracks(); tracks.forEach(t=>t.stop());
+    blob=new Blob(chunks,{type:rec.mimeType||('video/'+ext)}); rec=null;
+    if(url) URL.revokeObjectURL(url); url=URL.createObjectURL(blob);
+    prev.src=url; prev.hidden=false; saveBtn.disabled=false;
+    note.textContent='Clip ready: '+fmt((performance.now()-t0)/1000)+', '+(blob.size/1048576).toFixed(1)+' MB ('+ext.toUpperCase()+').';
+  }
+  btn.addEventListener('click',()=>{ if(rec&&rec.state!=='inactive') rec.stop(); else start(); });
+  window.addEventListener('keydown',e=>{ if(e.key==='r'&&e.altKey){ e.preventDefault(); btn.click(); } });
+  saveBtn.addEventListener('click',async()=>{
+    if(!blob) return; const name='pixel-skate-park-'+new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')+'.'+ext;
+    const api=dlApi?await dlApi:null;
+    if(api){ try{ await api.save({filename:name,data:blob}); note.textContent='Saved '+name; }
+      catch(e){ note.textContent=e&&e.code==='declined'?'Save cancelled.':'Could not save here ('+(e&&e.code||'error')+'). Right-click the preview → Save video as.'; } return; }
+    const a=document.createElement('a'); a.href=url; a.download=name; document.body.appendChild(a); a.click(); a.remove();
+  });
+}
 </script>
